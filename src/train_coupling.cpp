@@ -341,8 +341,20 @@ static void LeaveStationForCoupling(Train *t)
 }
 
 /**
+ * Is an order a station order at which the passive train of a combination stops?
+ * A 'via' order does not stop at its destination, it only routes the train, which the passive train does not do.
+ * @param order The order.
+ * @return True if the passive train stops at the destination of the order.
+ */
+static bool IsCoupledPassiveStopOrder(const Order *order)
+{
+	return order != nullptr && order->IsType(OT_GOTO_STATION) && (order->GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION) == 0;
+}
+
+/**
  * Let the passive train of a combination process its orders up to its next station order, as ProcessOrders does for a front vehicle.
- * Conditional, slot and counter orders are executed. Orders with another destination, such as depot and waypoint orders, are skipped while coupled.
+ * Conditional, slot and counter orders are executed. Orders with another destination, such as depot, waypoint and 'via' station orders,
+ * are skipped while coupled.
  * @param passive The head of the passive train.
  */
 static void AdvanceCoupledPassiveOrders(Train *passive)
@@ -355,6 +367,12 @@ static void AdvanceCoupledPassiveOrders(Train *passive)
 		const Order *order = passive->GetOrder(passive->cur_real_order_index);
 		switch (order->GetType()) {
 			case OT_GOTO_STATION:
+				if (!IsCoupledPassiveStopOrder(order)) {
+					/* The combination drives through this station on the route of the leading train. */
+					UpdateVehicleTimetable(passive, true);
+					passive->IncrementRealOrderIndex();
+					break;
+				}
 				passive->current_order = *order;
 				InvalidateVehicleOrder(passive, 0);
 				return;
@@ -1258,6 +1276,41 @@ static std::vector<std::pair<VehicleID, bool>> _pending_train_splits;
  * @param head The head of the combination.
  * @param station The station.
  */
+/**
+ * Bring the orders of the passive train of a combination back in step, when the combination stops at a station which is not
+ * the next station order of the passive train. This happens when the leading train passed the station of that order without stopping.
+ * The passive train continues with its first following order at which it stops at this station.
+ * The search does not go past a coupling or split order, so the passive train does not skip the part of its orders after the split.
+ * @param passive The head of the passive train.
+ * @param station The station at which the combination stopped.
+ */
+static void ResyncCoupledPassiveOrders(Train *passive, StationID station)
+{
+	const VehicleOrderID num_orders = passive->GetNumOrders();
+	if (passive->GetNumManualOrders() == 0 || num_orders < 2) return;
+
+	const VehicleOrderID current = passive->cur_real_order_index;
+	const Order *current_order = passive->GetOrder(current);
+	if (current_order == nullptr || current_order->GetCouplingMode() != OrderCouplingMode::None) return;
+	if (IsCoupledPassiveStopOrder(current_order) && current_order->GetDestination() == station) return;
+
+	for (VehicleOrderID step = 1; step < num_orders; step++) {
+		const VehicleOrderID index = (current + step) % num_orders;
+		const Order *order = passive->GetOrder(index);
+		if (IsCoupledPassiveStopOrder(order) && order->GetDestination() == station) {
+			Debug(misc, 1, "Train coupling: passive train {} skips from order {} to order {} at station {}",
+					passive->unitnumber, current + 1, index + 1, station);
+			passive->cur_implicit_order_index = passive->cur_real_order_index = index;
+			passive->UpdateRealOrderIndex();
+			passive->cur_timetable_order_index = INVALID_VEH_ORDER_ID;
+			passive->current_order = *order;
+			InvalidateVehicleOrder(passive, VIWD_MODIFY_ORDERS);
+			return;
+		}
+		if (order->GetCouplingMode() != OrderCouplingMode::None) return;
+	}
+}
+
 void OnCombinationEnteredStation(Train *head, StationID station)
 {
 	Train *passive = GetCoupledPassiveHead(head);
@@ -1270,13 +1323,16 @@ void OnCombinationEnteredStation(Train *head, StationID station)
 	/* The passive train heads for its next station order. Combinations coupled by older versions might not have one yet,
 	 * and the orders might have been changed while coupled. */
 	const Order *next_order = passive->GetNumManualOrders() > 0 ? passive->GetOrder(passive->cur_real_order_index) : nullptr;
-	if (!passive->current_order.IsType(OT_GOTO_STATION) || next_order == nullptr || !next_order->IsType(OT_GOTO_STATION) ||
+	if (!passive->current_order.IsType(OT_GOTO_STATION) || !IsCoupledPassiveStopOrder(next_order) ||
 			next_order->GetDestination() != passive->current_order.GetDestination()) {
 		AdvanceCoupledPassiveOrders(passive);
 	}
 
+	/* The leading train might have passed the station of the next order of the passive train without stopping. */
+	ResyncCoupledPassiveOrders(passive, station);
+
 	const Order *passive_order = passive->GetOrder(passive->cur_real_order_index);
-	if (passive_order != nullptr && passive_order->IsType(OT_GOTO_STATION) && passive_order->GetDestination() == station) {
+	if (IsCoupledPassiveStopOrder(passive_order) && passive_order->GetDestination() == station) {
 		if (passive_order->GetCouplingMode() == OrderCouplingMode::Split) {
 			split = true;
 		} else if (!split) {

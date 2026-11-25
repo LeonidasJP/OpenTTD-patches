@@ -99,7 +99,9 @@ Het passieve stel houdt zijn eigen order- en dienstregelingsgegevens bij, precie
 - **Naar de volgende stationsorder:** bij het koppelen en bij elk vertrek loopt het passieve stel door zijn orders tot de volgende stationsorder, zoals `ProcessOrders` dat doet:
   - conditionele orders, slots en tellers worden uitgevoerd;
   - depot-, waypoint- en labelorders worden overgeslagen, met een normale dienstregelingsstap;
+  - stationsorders met "niet stoppen op bestemming" (via) ook. Ze bepalen alleen de route, en die volgt de leider. Zonder deze regel bleef het passieve stel op zo'n order staan als de leider er doorheen reed. Bij RB33 is dat "Aachen Rangeerterrein" vóór het depot; het stel liep daarna één order achter en reed na het splitsen terug naar het rangeerterrein;
   - de huidige order (`current_order`) wordt die stationsorder.
+- **Weer in de pas** (`ResyncCoupledPassiveOrders`): stopt de combinatie op een station dat niet bij de huidige order van het passieve stel hoort, dan zoekt het stel vooruit naar zijn eerste stationsorder bij dit station waar het stopt, en gaat daarmee verder (zoals "ga naar order"). Dat gebeurt als de leider een station van het passieve stel passeert zonder te stoppen. Het zoeken stopt bij een koppel- of splitsorder, zodat het stel nooit het deel van zijn orders na het splitsen overslaat. Staat de huidige order zelf op koppelen of splitsen, dan wordt niet gezocht. Vindt het stel niets, dan blijft de order staan.
 - **Stop op het station van de huidige order, zonder splitsen:**
   - Bij aankomst wordt de reistijd verwerkt (`UpdateVehicleTimetable(passief, true)`) en wordt de huidige order "laden".
   - Bij vertrek van de leider wordt de wachttijd verwerkt (`UpdateVehicleTimetable(passief, false)`), en gaat het stel door naar de volgende order.
