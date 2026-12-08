@@ -223,7 +223,7 @@ private:
 class FVideoDriver_Win32D3D11 : public DriverFactoryBase {
 public:
 	/** Constructor for the D3D11 video driver factory. */
-	FVideoDriver_Win32D3D11() : DriverFactoryBase(Driver::Type::Video, 10, "win32-d3d11", "Win32 D3D11 Video Driver")
+	FVideoDriver_Win32D3D11() : DriverFactoryBase(Driver::Type::Video, 7, "win32-d3d11", "Win32 D3D11 Video Driver") // Temporarily reduce priority from 10 to 7
 	{
 	}
 
@@ -306,7 +306,7 @@ std::string_view VideoDriver_Win32D3D11::InitD3D()
 		.Format = DXGI_FORMAT_B8G8R8A8_UNORM,
 		.Usage = D3D11_USAGE_DEFAULT,
 		.BindFlags = D3D11_BIND_SHADER_RESOURCE,
-		.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
+		.CPUAccessFlags = 0,
 		.MiscFlags = 0
 	};
 
@@ -741,7 +741,7 @@ void VideoDriver_Win32D3D11::Paint()
 			.back = 1
 		};
 
-		device_ctx->UpdateSubresource(pal_texture.Get(), 0, &box, local_palette.palette + local_palette.first_dirty, 256, 0);
+		device_ctx->UpdateSubresource(pal_texture.Get(), 0, &box, local_palette.palette + local_palette.first_dirty, sizeof(local_palette.palette), 0);
 
 		if (blitter->UsePaletteAnimation() == Blitter::PaletteAnimation::Blitter) {
 			blitter->PaletteAnimate(local_palette);

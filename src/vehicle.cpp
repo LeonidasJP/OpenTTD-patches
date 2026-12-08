@@ -263,8 +263,22 @@ bool Vehicle::NeedsServicing() const
 	bool service_not_due;
 	/* Service intervals can be measured in different units, which we handle individually. */
 	if (this->ServiceIntervalIsPercent()) {
-		/* Service interval is in percents. */
-		service_not_due = (this->reliability >= this->GetEngine()->reliability * (100 - this->GetServiceInterval()) / 100);
+		/* Service interval is in percents, check all engines when using improved breakdowns. */
+		const auto interval = this->GetServiceInterval();
+		bool is_due = (this->reliability < this->GetEngine()->reliability * (100 - interval) / 100);
+
+		if (!is_due && this->type == VehicleType::Train && _settings_game.vehicle.improved_breakdowns && Train::From(this)->tcache.cached_num_engines > 1) {
+			for (const Vehicle *u = this->Next(); u != nullptr; u = u->Next()) {
+				if (Train::From(u)->IsEngine() || Train::From(u)->IsMultiheaded()) {
+					if (u->reliability < u->GetEngine()->reliability * (100 - interval) / 100) {
+						is_due = true;
+						break;
+					}
+				}
+			}
+		}
+
+		service_not_due = !is_due;
 	} else if (EconTime::UsingWallclockUnits()) {
 		/* Service interval is in minutes. */
 		service_not_due = (this->date_of_last_service + (this->GetServiceInterval() * EconTime::DAYS_IN_ECONOMY_WALLCLOCK_MONTH) >= EconTime::CurDate());
@@ -1572,7 +1586,7 @@ void VehicleTickMotion(Vehicle *v, Vehicle *front)
 	/* Do not play any sound when in depot or tunnel */
 	if (v->vehstatus.Test(VehState::Hidden)) return;
 
-	v->motion_counter += front->cur_speed;
+	v->motion_counter += front->IsDrivingBackwards() ? -front->cur_speed : front->cur_speed;
 	if (_settings_client.sound.vehicle && _settings_client.music.effect_vol != 0) {
 		/* Play a running sound if the motion counter passes 256 (Do we not skip sounds?) */
 		if (GB(v->motion_counter, 0, 8) < front->cur_speed) PlayVehicleSound(v, VehicleSoundEvent::Running);
@@ -2302,7 +2316,7 @@ void CheckVehicleBreakdown(Vehicle *v)
 	if (_settings_game.difficulty.vehicle_breakdowns == VehicleBreakdowns::None && _settings_game.order.no_servicing_if_no_breakdowns) return;
 
 	/* With Reduced breakdowns, vehicles (un)loading at stations don't lose reliability. */
-	if (_settings_game.difficulty.vehicle_breakdowns != VehicleBreakdowns::Normal && v->current_order.IsType(OT_LOADING)) return;
+	if (_settings_game.difficulty.vehicle_breakdowns != VehicleBreakdowns::Normal && v->First()->current_order.IsType(OT_LOADING)) return;
 
 	/* Decrease reliability. */
 	const int rel_old = v->reliability;
