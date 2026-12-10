@@ -776,6 +776,9 @@ struct DepartureViaTerminusState {
 	bool found_terminus = false;
 	bool found_halt = false;
 
+	/* Whether an intermediate scheduled dispatch point has been used as the via station. */
+	bool dispatch_via_set = false;
+
 	/* Whether the terminus was found at an explicit end of the journey: an unload all order, or a depot halt order. */
 	bool found_explicit_end = false;
 
@@ -789,6 +792,7 @@ struct DepartureViaTerminusState {
 		StationID candidate_via;
 		StationID pending_via;
 		StationID pending_via2;
+		bool dispatch_via_set;
 	};
 	std::optional<DispatchSnapshot> dispatch_snapshot;
 
@@ -799,8 +803,23 @@ struct DepartureViaTerminusState {
 };
 
 /**
+ * Get the station of an intermediate scheduled dispatch order which acts as an implicit departure board via order.
+ * @param order Order to check.
+ * @return The station, or StationID::Invalid() if the order is not a scheduled dispatch order at a station.
+ */
+static StationID GetImplicitDispatchViaStation(const Order *order)
+{
+	if (!order->IsType(OT_GOTO_STATION) || !order->IsScheduledDispatchOrder(true)) return StationID::Invalid();
+	return order->GetDestination().ToStationID();
+}
+
+/**
  * Handle following the order list beyond an intermediate scheduled dispatch order.
  * The state is saved, in case the vehicle turns around at this dispatch point, see FinaliseDispatchPoints.
+ *
+ * An intermediate scheduled dispatch point at a station acts as an implicit departure board via order.
+ * The first dispatch point becomes the via station, any via station found before it moves to the secondary via.
+ * A further dispatch point becomes the secondary via station, if that is still free.
  * @param d Departure.
  * @param order Scheduled dispatch order which is passed.
  */
@@ -808,8 +827,24 @@ void DepartureViaTerminusState::PassDispatchPoint(Departure *d, const Order *ord
 {
 	this->dispatch_snapshot = DispatchSnapshot{
 		d->calling_at.size(), d->terminus, d->via, d->via2, d->remove_vias.size(),
-		this->candidate_via, this->pending_via, this->pending_via2
+		this->candidate_via, this->pending_via, this->pending_via2, this->dispatch_via_set
 	};
+
+	const StationID st = GetImplicitDispatchViaStation(order);
+	if (st == StationID::Invalid()) return;
+
+	if (!this->dispatch_via_set) {
+		this->dispatch_via_set = true;
+		if (d->via != st) {
+			d->via2 = d->via;
+			d->via = st;
+		}
+		/* Any pending via labels have been superseded. */
+		this->pending_via = StationID::Invalid();
+		this->pending_via2 = StationID::Invalid();
+	} else if (d->via2 == StationID::Invalid() && d->via != st) {
+		d->via2 = st;
+	}
 }
 
 /**
@@ -832,6 +867,7 @@ void DepartureViaTerminusState::FinaliseDispatchPoints(Departure *d)
 	this->candidate_via = snapshot.candidate_via;
 	this->pending_via = snapshot.pending_via;
 	this->pending_via2 = snapshot.pending_via2;
+	this->dispatch_via_set = snapshot.dispatch_via_set;
 	this->found_terminus = !d->calling_at.empty();
 	this->found_halt = false;
 	this->dispatch_snapshot.reset();
@@ -863,6 +899,11 @@ bool DepartureViaTerminusState::CheckOrder(const Vehicle *v, Departure *d, const
 			order->GetType() == OT_GOTO_STATION &&
 			d->via == StationID::Invalid()) {
 		this->candidate_via = order->GetDestination().ToStationID();
+	}
+
+	if (order->GetType() == OT_LABEL && order->GetLabelSubType() == OLST_DEPARTURES_VIA && this->dispatch_via_set && d->via2 == StationID::Invalid() && order->GetDestination().ToStationID() != d->via) {
+		/* The via station is an intermediate dispatch point, use the first via label after it as the secondary via station. */
+		d->via2 = order->GetDestination().ToStationID();
 	}
 
 	if (order->GetType() == OT_LABEL && order->GetLabelSubType() == OLST_DEPARTURES_VIA && d->via == StationID::Invalid() && this->pending_via == StationID::Invalid()) {
@@ -1018,6 +1059,57 @@ static bool ProcessArrivalHistory(Departure *d, std::span<ArrivalHistoryEntry> a
 		}
 
 		d->terminus = make_call_at(origin);
+
+		/* Intermediate scheduled dispatch points between the origin and the arrival act as implicit via orders.
+		 * Departure board via labels after the first such dispatch point are used as the secondary via station. */
+		StationID dispatch_via = StationID::Invalid();
+		StationID dispatch_via2 = StationID::Invalid();
+		StationID label_via = StationID::Invalid();
+		/* A dispatch point is not passed through if the vehicle ends its journey there, or turns around after it:
+		 * it calls at a station after it which it also called at before it, since the previous end of its journey. */
+		auto is_journey_end = [&](const Order *o) -> bool {
+			return o->IsType(OT_GOTO_STATION) && o->GetUnloadType() == OrderUnloadType::Unload && !calling_settings.DepartureNoLoadTest();
+		};
+		auto is_pass_through_dispatch = [&](uint idx) -> bool {
+			if (is_journey_end(arrival_history[idx].order)) return false;
+			uint journey_start = 0;
+			for (uint i = idx; i > 0; i--) {
+				if (is_journey_end(arrival_history[i - 1].order)) {
+					journey_start = i;
+					break;
+				}
+			}
+			for (uint before = journey_start; before < idx; before++) {
+				const Order *ob = arrival_history[before].order;
+				if (!ob->IsType(OT_GOTO_STATION) || !IsCallingPointTargetOrder(ob)) continue;
+				for (uint after = idx + 1; after < (uint)arrival_history.size(); after++) {
+					const Order *oa = arrival_history[after].order;
+					if (oa->IsType(OT_GOTO_STATION) && IsCallingPointTargetOrder(oa) && oa->GetDestination() == ob->GetDestination()) return false;
+				}
+			}
+			return true;
+		};
+		for (uint i = origin_arrival_history_index + 1; i < (uint)arrival_history.size(); i++) {
+			const Order *o = arrival_history[i].order;
+			const StationID st = GetImplicitDispatchViaStation(o);
+			if (st != StationID::Invalid() && !source.StationMatches(st) && !d->terminus.target.MatchesStationID(st) && is_pass_through_dispatch(i)) {
+				if (dispatch_via == StationID::Invalid()) {
+					dispatch_via = st;
+				} else if (dispatch_via2 == StationID::Invalid() && st != dispatch_via) {
+					dispatch_via2 = st;
+				}
+			} else if (o->IsType(OT_LABEL) && o->GetLabelSubType() == OLST_DEPARTURES_VIA && label_via == StationID::Invalid()) {
+				label_via = o->GetDestination().ToStationID();
+			}
+		}
+		if (dispatch_via != StationID::Invalid()) {
+			d->via = dispatch_via;
+			if (dispatch_via2 != StationID::Invalid()) {
+				d->via2 = dispatch_via2;
+			} else if (label_via != dispatch_via) {
+				d->via2 = label_via;
+			}
+		}
 
 		return true;
 	}
@@ -1394,12 +1486,17 @@ static DepartureList MakeDepartureListLiveMode(DepartureOrderDestinationDetector
 				/* We're not interested in this order any further if we're not calling at it. */
 				if (via_state.HandleCallingPoint(d, order, c, calling_settings)) break;
 
+				/* An intermediate scheduled dispatch point acts as an implicit via order. */
+				if (order->IsScheduledDispatchOrder(true)) via_state.PassDispatchPoint(d, order);
+
 				departure_tick += order->GetWaitTime();
 
 				/* Get the next order, which may be the vehicle's first order. */
 				order = lod.v->orders->GetNext(order);
 				travel_time_required = true;
 			}
+
+			via_state.FinaliseDispatchPoints(d);
 
 			if (via_state.found_terminus) {
 				/* Add the departure to the result list. */
