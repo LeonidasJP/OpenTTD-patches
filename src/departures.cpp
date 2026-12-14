@@ -776,9 +776,102 @@ struct DepartureViaTerminusState {
 	bool found_terminus = false;
 	bool found_halt = false;
 
+	/* Whether an intermediate scheduled dispatch point has been used as the via station. */
+	bool dispatch_via_set = false;
+
+	/* Whether the terminus was found at an explicit end of the journey: an unload all order, or a depot halt order. */
+	bool found_explicit_end = false;
+
+	/* State of the departure and the via state at the last intermediate scheduled dispatch point which was passed. */
+	struct DispatchSnapshot {
+		size_t calling_at_size;
+		CallAt terminus;
+		StationID via;
+		StationID via2;
+		size_t remove_vias_size;
+		StationID candidate_via;
+		StationID pending_via;
+		StationID pending_via2;
+		bool dispatch_via_set;
+	};
+	std::optional<DispatchSnapshot> dispatch_snapshot;
+
 	bool CheckOrder(const Vehicle *v, Departure *d, const Order *order, DepartureOrderDestinationDetector source, DepartureCallingSettings calling_settings);
 	bool HandleCallingPoint(Departure *d, const Order *order, CallAt c, DepartureCallingSettings calling_settings);
+	void PassDispatchPoint(Departure *d, const Order *order);
+	void FinaliseDispatchPoints(Departure *d);
 };
+
+/**
+ * Get the station of an intermediate scheduled dispatch order which acts as an implicit departure board via order.
+ * @param order Order to check.
+ * @return The station, or StationID::Invalid() if the order is not a scheduled dispatch order at a station.
+ */
+static StationID GetImplicitDispatchViaStation(const Order *order)
+{
+	if (!order->IsType(OT_GOTO_STATION) || !order->IsScheduledDispatchOrder(true)) return StationID::Invalid();
+	return order->GetDestination().ToStationID();
+}
+
+/**
+ * Handle following the order list beyond an intermediate scheduled dispatch order.
+ * The state is saved, in case the vehicle turns around at this dispatch point, see FinaliseDispatchPoints.
+ *
+ * An intermediate scheduled dispatch point at a station acts as an implicit departure board via order.
+ * The first dispatch point becomes the via station, any via station found before it moves to the secondary via.
+ * A further dispatch point becomes the secondary via station, if that is still free.
+ * @param d Departure.
+ * @param order Scheduled dispatch order which is passed.
+ */
+void DepartureViaTerminusState::PassDispatchPoint(Departure *d, const Order *order)
+{
+	this->dispatch_snapshot = DispatchSnapshot{
+		d->calling_at.size(), d->terminus, d->via, d->via2, d->remove_vias.size(),
+		this->candidate_via, this->pending_via, this->pending_via2, this->dispatch_via_set
+	};
+
+	const StationID st = GetImplicitDispatchViaStation(order);
+	if (st == StationID::Invalid()) return;
+
+	if (!this->dispatch_via_set) {
+		this->dispatch_via_set = true;
+		if (d->via != st) {
+			d->via2 = d->via;
+			d->via = st;
+		}
+		/* Any pending via labels have been superseded. */
+		this->pending_via = StationID::Invalid();
+		this->pending_via2 = StationID::Invalid();
+	} else if (d->via2 == StationID::Invalid() && d->via != st) {
+		d->via2 = st;
+	}
+}
+
+/**
+ * Finalise the terminus after the order list has been followed beyond intermediate scheduled dispatch points.
+ * A dispatch point is only passed through if the journey continues to an explicit end (an unload all order or a depot halt order).
+ * Otherwise, the vehicle turns around at or after the last dispatch point which was passed (e.g. it calls at a station again,
+ * or returns to the departure order), and that dispatch point is the terminus, as it was before dispatch points could be passed.
+ * @param d Departure.
+ */
+void DepartureViaTerminusState::FinaliseDispatchPoints(Departure *d)
+{
+	if (!this->dispatch_snapshot.has_value() || this->found_explicit_end) return;
+
+	const DispatchSnapshot &snapshot = *this->dispatch_snapshot;
+	d->calling_at.resize(snapshot.calling_at_size, CallAt(CallAtTargetID()));
+	d->terminus = snapshot.terminus;
+	d->via = snapshot.via;
+	d->via2 = snapshot.via2;
+	d->remove_vias.resize(snapshot.remove_vias_size);
+	this->candidate_via = snapshot.candidate_via;
+	this->pending_via = snapshot.pending_via;
+	this->pending_via2 = snapshot.pending_via2;
+	this->dispatch_via_set = snapshot.dispatch_via_set;
+	this->found_terminus = !d->calling_at.empty();
+	this->found_halt = false;
+	this->dispatch_snapshot.reset();
+}
 
 /**
  * Check the order terminus and via states.
@@ -806,6 +899,11 @@ bool DepartureViaTerminusState::CheckOrder(const Vehicle *v, Departure *d, const
 			order->GetType() == OT_GOTO_STATION &&
 			d->via == StationID::Invalid()) {
 		this->candidate_via = order->GetDestination().ToStationID();
+	}
+
+	if (order->GetType() == OT_LABEL && order->GetLabelSubType() == OLST_DEPARTURES_VIA && this->dispatch_via_set && d->via2 == StationID::Invalid() && order->GetDestination().ToStationID() != d->via) {
+		/* The via station is an intermediate dispatch point, use the first via label after it as the secondary via station. */
+		d->via2 = order->GetDestination().ToStationID();
 	}
 
 	if (order->GetType() == OT_LABEL && order->GetLabelSubType() == OLST_DEPARTURES_VIA && d->via == StationID::Invalid() && this->pending_via == StationID::Invalid()) {
@@ -844,7 +942,10 @@ bool DepartureViaTerminusState::HandleCallingPoint(Departure *d, const Order *or
 
 	if (order->IsType(OT_GOTO_DEPOT)) {
 		bool is_halt = (order->GetDepotActionType() & ODATFB_HALT) != 0;
-		if (is_halt) this->found_halt = true;
+		if (is_halt) {
+			this->found_halt = true;
+			this->found_explicit_end = true;
+		}
 		return is_halt;
 	}
 
@@ -861,6 +962,7 @@ bool DepartureViaTerminusState::HandleCallingPoint(Departure *d, const Order *or
 	if (order->GetType() == OT_GOTO_STATION && order->GetUnloadType() == OrderUnloadType::Unload && !calling_settings.DepartureNoLoadTest()) {
 		if (d->calling_at.size() > 0) {
 			this->found_terminus = true;
+			this->found_explicit_end = true;
 		}
 		return true;
 	}
@@ -957,6 +1059,57 @@ static bool ProcessArrivalHistory(Departure *d, std::span<ArrivalHistoryEntry> a
 		}
 
 		d->terminus = make_call_at(origin);
+
+		/* Intermediate scheduled dispatch points between the origin and the arrival act as implicit via orders.
+		 * Departure board via labels after the first such dispatch point are used as the secondary via station. */
+		StationID dispatch_via = StationID::Invalid();
+		StationID dispatch_via2 = StationID::Invalid();
+		StationID label_via = StationID::Invalid();
+		/* A dispatch point is not passed through if the vehicle ends its journey there, or turns around after it:
+		 * it calls at a station after it which it also called at before it, since the previous end of its journey. */
+		auto is_journey_end = [&](const Order *o) -> bool {
+			return o->IsType(OT_GOTO_STATION) && o->GetUnloadType() == OrderUnloadType::Unload && !calling_settings.DepartureNoLoadTest();
+		};
+		auto is_pass_through_dispatch = [&](uint idx) -> bool {
+			if (is_journey_end(arrival_history[idx].order)) return false;
+			uint journey_start = 0;
+			for (uint i = idx; i > 0; i--) {
+				if (is_journey_end(arrival_history[i - 1].order)) {
+					journey_start = i;
+					break;
+				}
+			}
+			for (uint before = journey_start; before < idx; before++) {
+				const Order *ob = arrival_history[before].order;
+				if (!ob->IsType(OT_GOTO_STATION) || !IsCallingPointTargetOrder(ob)) continue;
+				for (uint after = idx + 1; after < (uint)arrival_history.size(); after++) {
+					const Order *oa = arrival_history[after].order;
+					if (oa->IsType(OT_GOTO_STATION) && IsCallingPointTargetOrder(oa) && oa->GetDestination() == ob->GetDestination()) return false;
+				}
+			}
+			return true;
+		};
+		for (uint i = origin_arrival_history_index + 1; i < (uint)arrival_history.size(); i++) {
+			const Order *o = arrival_history[i].order;
+			const StationID st = GetImplicitDispatchViaStation(o);
+			if (st != StationID::Invalid() && !source.StationMatches(st) && !d->terminus.target.MatchesStationID(st) && is_pass_through_dispatch(i)) {
+				if (dispatch_via == StationID::Invalid()) {
+					dispatch_via = st;
+				} else if (dispatch_via2 == StationID::Invalid() && st != dispatch_via) {
+					dispatch_via2 = st;
+				}
+			} else if (o->IsType(OT_LABEL) && o->GetLabelSubType() == OLST_DEPARTURES_VIA && label_via == StationID::Invalid()) {
+				label_via = o->GetDestination().ToStationID();
+			}
+		}
+		if (dispatch_via != StationID::Invalid()) {
+			d->via = dispatch_via;
+			if (dispatch_via2 != StationID::Invalid()) {
+				d->via2 = dispatch_via2;
+			} else if (label_via != dispatch_via) {
+				d->via2 = label_via;
+			}
+		}
 
 		return true;
 	}
@@ -1333,12 +1486,17 @@ static DepartureList MakeDepartureListLiveMode(DepartureOrderDestinationDetector
 				/* We're not interested in this order any further if we're not calling at it. */
 				if (via_state.HandleCallingPoint(d, order, c, calling_settings)) break;
 
+				/* An intermediate scheduled dispatch point acts as an implicit via order. */
+				if (order->IsScheduledDispatchOrder(true)) via_state.PassDispatchPoint(d, order);
+
 				departure_tick += order->GetWaitTime();
 
 				/* Get the next order, which may be the vehicle's first order. */
 				order = lod.v->orders->GetNext(order);
 				travel_time_required = true;
 			}
+
+			via_state.FinaliseDispatchPoints(d);
 
 			if (via_state.found_terminus) {
 				/* Add the departure to the result list. */
@@ -1521,6 +1679,13 @@ struct DepartureListScheduleModeSlotEvaluator {
 	uint slot_index{};
 	bool departure_dependant_condition_found = false;
 
+	/** Dispatch slot predicted at a later scheduled dispatch order of a different schedule, during evaluation of a single departure. */
+	struct PredictedDispatch {
+		uint schedule_index;
+		LastDispatchRecord record;
+	};
+	std::vector<PredictedDispatch> predicted_dispatches;
+
 	void EvaluateSlots(DepartureTypes types);
 
 private:
@@ -1532,7 +1697,68 @@ private:
 	void EvaluateSlotIndexForType(DepartureType type);
 	void CheckSourceOrderArrival(const Order *order, StateTicks departure_tick);
 	std::string_view GetRouteID() const;
+	std::string_view GetArrivalRouteID() const;
+	bool PredictLaterDispatch(const Order *order, StateTicks &departure_tick);
 };
+
+/**
+ * Predict the slot a vehicle uses at a later scheduled dispatch order, so that the terminus and calling points of a departure can be followed beyond it.
+ * The vehicle is assumed to be on time, and to take the first slot which is not before its ready to depart time.
+ * Slot usage by other vehicles is not tracked.
+ * @param order Scheduled dispatch order.
+ * @param departure_tick Ready to depart time at the order, updated to the predicted dispatch time on success.
+ * @return true if a slot was predicted and the departure can be followed beyond this order.
+ */
+bool DepartureListScheduleModeSlotEvaluator::PredictLaterDispatch(const Order *order, StateTicks &departure_tick)
+{
+	const uint schedule_index = order->GetDispatchScheduleIndex();
+
+	/* Reaching the source schedule again is the start of another departure from it. */
+	if (schedule_index == this->schedule_index) return false;
+
+	/* Don't loop through the same schedule more than once. */
+	for (const PredictedDispatch &it : this->predicted_dispatches) {
+		if (it.schedule_index == schedule_index) return false;
+	}
+
+	if (schedule_index >= this->v->orders->GetScheduledDispatchScheduleCount()) return false;
+	const DispatchSchedule &ds = this->v->orders->GetDispatchScheduleByIndex(schedule_index);
+	const uint32_t duration = ds.GetScheduledDispatchDuration();
+	if (duration == 0) return false;
+
+	const StateTicks minimum = departure_tick;
+	const StateTicks begin = ds.GetScheduledDispatchStartTick();
+
+	StateTicks best_tick = INVALID_STATE_TICKS;
+	int best_index = -1;
+	int slot_index = 0;
+	for (const DispatchSlot &slot : ds.GetScheduledDispatch()) {
+		const int this_slot = slot_index++;
+		if (slot.offset >= duration) continue;
+
+		StateTicks tick = begin + slot.offset;
+		if (tick < minimum) {
+			tick += CeilDivT<StateTicksDelta>(minimum - tick, StateTicksDelta{duration}).AsTicks() * duration;
+		} else {
+			tick -= ((tick - minimum) / duration).AsTicksT<uint>() * duration;
+		}
+
+		if (best_index < 0 || tick < best_tick) {
+			best_tick = tick;
+			best_index = this_slot;
+		}
+	}
+	if (best_index < 0) return false;
+
+	extern LastDispatchRecord MakeLastDispatchRecord(const DispatchSchedule &ds, StateTicks slot, int slot_index);
+	this->predicted_dispatches.push_back({ schedule_index, MakeLastDispatchRecord(ds, best_tick, best_index) });
+
+	/* The predicted slot depends on the departure time from the source schedule, so each slot must be evaluated individually. */
+	this->departure_dependant_condition_found = true;
+
+	departure_tick = best_tick;
+	return true;
+}
 
 DeparturesConditionalJumpResult DepartureListScheduleModeSlotEvaluator::EvaluateConditionalOrder(const Order *order, StateTicks eval_tick) {
 	if (order->GetConditionVariable() == OrderConditionVariable::TimeDate) {
@@ -1556,10 +1782,13 @@ DeparturesConditionalJumpResult DepartureListScheduleModeSlotEvaluator::Evaluate
 				extern LastDispatchRecord MakeLastDispatchRecord(const DispatchSchedule &ds, StateTicks slot, int slot_index);
 				record = MakeLastDispatchRecord(this->ds, this->slot, this->slot_index);
 				return &record;
-			} else {
-				/* Testing a different schedule index, handle as if there is no record */
-				return nullptr;
 			}
+			for (const PredictedDispatch &it : this->predicted_dispatches) {
+				/* Use the slot predicted at a later dispatch order of this departure */
+				if (it.schedule_index == schedule_index) return &it.record;
+			}
+			/* Testing a different schedule index, handle as if there is no record */
+			return nullptr;
 		};
 
 		return EvaluateDispatchSlotConditionalOrder(order, this->v->orders->GetScheduledDispatchScheduleSet(), eval_tick, get_vehicle_records).GetResult() ? DCJD_TAKEN : DCJD_NOT_TAKEN;
@@ -1595,6 +1824,12 @@ std::pair<const Order *, StateTicks> DepartureListScheduleModeSlotEvaluator::Eva
 
 	/* Computing departures: */
 	DepartureViaTerminusState via_state{};
+
+	/* Once the departure has been followed beyond a later dispatch order, next_state stays at that dispatch order. */
+	this->predicted_dispatches.clear();
+	auto predicted_guard = scope_guard([&]() {
+		this->predicted_dispatches.clear();
+	});
 
 	order = this->v->orders->GetNext(order);
 	bool travel_time_required = true;
@@ -1656,15 +1891,21 @@ std::pair<const Order *, StateTicks> DepartureListScheduleModeSlotEvaluator::Eva
 
 		departure_tick += order->GetWaitTime();
 
-		next_state = { order, departure_tick }; // Usable order to continue searching from
+		if (this->predicted_dispatches.empty()) next_state = { order, departure_tick }; // Usable order to continue searching from
 
 		if (stop_found) break;
 
 		if (order->IsScheduledDispatchOrder(true)) {
-			if (d.calling_at.size() > 0) {
-				via_state.found_terminus = true;
+			/* Follow the departure beyond a later dispatch order of a different schedule, using the slot the vehicle is expected to take there.
+			 * This requires a usable arrival time at the dispatch order. */
+			if (c.scheduled_tick == 0 || !this->PredictLaterDispatch(order, departure_tick)) {
+				if (d.calling_at.size() > 0) {
+					via_state.found_terminus = true;
+				}
+				break;
 			}
-			break;
+
+			via_state.PassDispatchPoint(&d, order);
 		}
 
 		/* Get the next order, which may be the vehicle's first order. */
@@ -1672,13 +1913,16 @@ std::pair<const Order *, StateTicks> DepartureListScheduleModeSlotEvaluator::Eva
 		travel_time_required = true;
 	}
 
+	via_state.FinaliseDispatchPoints(&d);
+
 	if (via_state.found_terminus) {
 		/* Add the departure to the result list. */
 		this->result.push_back(std::make_unique<Departure>(std::move(d)));
 	}
 
-	if (via_state.found_halt || c.scheduled_tick == 0) {
-		/* Found a halt order, or we don't have a usable departure time. We can't continue beyond here so clear the next state. */
+	if (this->predicted_dispatches.empty() && (via_state.found_halt || c.scheduled_tick == 0)) {
+		/* Found a halt order, or we don't have a usable departure time. We can't continue beyond here so clear the next state.
+		 * If the departure was followed beyond a later dispatch order, next_state is that dispatch order, which had a usable time. */
 		next_state.first = nullptr;
 	}
 
@@ -1704,6 +1948,19 @@ std::string_view DepartureListScheduleModeSlotEvaluator::GetRouteID() const
 	}
 }
 
+/**
+ * Get the route ID for an arrival.
+ * If the vehicle was followed beyond a later dispatch order, use the route ID of the slot predicted at the last such dispatch order.
+ */
+std::string_view DepartureListScheduleModeSlotEvaluator::GetArrivalRouteID() const
+{
+	if (this->predicted_dispatches.empty()) return this->GetRouteID();
+
+	const PredictedDispatch &predicted = this->predicted_dispatches.back();
+	if (predicted.record.route_id == 0) return {};
+	return this->v->orders->GetDispatchScheduleByIndex(predicted.schedule_index).GetSupplementaryName(DispatchSchedule::SupplementaryNameType::RouteID, predicted.record.route_id);
+}
+
 void DepartureListScheduleModeSlotEvaluator::EvaluateSlotIndex(uint slot_index, DepartureTypes types)
 {
 	this->slot_index = slot_index;
@@ -1727,6 +1984,11 @@ void DepartureListScheduleModeSlotEvaluator::EvaluateSlotIndexForType(DepartureT
 	StateTicks departure_tick = this->slot;
 	const Order *order = this->start_order;
 
+	this->predicted_dispatches.clear();
+	auto predicted_guard = scope_guard([&]() {
+		this->predicted_dispatches.clear();
+	});
+
 	while (type == D_DEPARTURE && calling_settings.IsDeparture(order, this->source)) {
 		std::tie(order, departure_tick) = this->EvaluateDepartureFromSourceOrder(order, departure_tick);
 		if (order == nullptr) return;
@@ -1738,6 +2000,21 @@ void DepartureListScheduleModeSlotEvaluator::EvaluateSlotIndexForType(DepartureT
 	if (type == D_ARRIVAL) {
 		this->arrival_history.push_back({ order, (departure_tick - this->slot).AsTicks() });
 	}
+
+	/* For arrivals, the vehicle is followed beyond later dispatch orders of a different schedule if it passes through them.
+	 * Arrivals found after the last dispatch point which was passed are tentative: they are only kept if the vehicle then reaches an
+	 * explicit end of its journey (an unload all order) or another dispatch point, and are removed if it turns around instead.
+	 * Removed arrivals are instead found from that dispatch point itself, with it as the origin. */
+	size_t tentative_start = SIZE_MAX;
+	bool journey_ended = false;
+	std::vector<StationID> visited_stations;
+	if (type == D_ARRIVAL && this->start_order->IsType(OT_GOTO_STATION)) visited_stations.push_back(this->start_order->GetDestination().ToStationID());
+	auto discard_tentative = [&]() {
+		if (tentative_start != SIZE_MAX) {
+			this->result.erase(this->result.begin() + tentative_start, this->result.end());
+			tentative_start = SIZE_MAX;
+		}
+	};
 
 	order = this->v->orders->GetNext(order);
 	bool require_travel_time = true;
@@ -1763,18 +2040,42 @@ void DepartureListScheduleModeSlotEvaluator::EvaluateSlotIndexForType(DepartureT
 			d.order = order;
 			d.scheduled_waiting_time = Departure::INVALID_WAIT_TICKS;
 			if (this->calling_settings.VehicleCycleTrackingEnabled()) d.sequence_id = this->sequence_id_handler.last_sequence_id;
-			if (this->calling_settings.DispatchScheduleRouteIDEnabled()) d.schedule_route_id = this->GetRouteID();
+			if (this->calling_settings.DispatchScheduleRouteIDEnabled()) d.schedule_route_id = this->GetArrivalRouteID();
 			if (ProcessArrivalHistory(&d, this->arrival_history, (departure_tick - this->slot).AsTicks(), this->source, this->calling_settings)) {
 				this->result.push_back(std::make_unique<Departure>(std::move(d)));
 			}
 			/* Continue to see if further arrivals can be found, e.g. in the opposite direction */
 		}
 
+		if (type == D_ARRIVAL && order->IsType(OT_GOTO_STATION) && IsCallingPointTargetOrder(order)) {
+			const StationID st = order->GetDestination().ToStationID();
+			if (tentative_start != SIZE_MAX && std::find(visited_stations.begin(), visited_stations.end(), st) != visited_stations.end()) {
+				/* The vehicle turns around after the last dispatch point which was passed */
+				discard_tentative();
+				return;
+			}
+			visited_stations.push_back(st);
+			if (order->GetUnloadType() == OrderUnloadType::Unload && !this->calling_settings.DepartureNoLoadTest()) {
+				/* Explicit end of the journey */
+				tentative_start = SIZE_MAX;
+				journey_ended = true;
+			}
+		}
+
 		departure_tick += order->GetWaitTime();
 
 		if (order->IsScheduledDispatchOrder(true)) {
-			if (type == D_DEPARTURE) this->CheckSourceOrderArrival(order, departure_tick);
-			return;
+			if (type == D_DEPARTURE) {
+				this->CheckSourceOrderArrival(order, departure_tick);
+				return;
+			}
+			/* For arrivals, follow the vehicle beyond a later dispatch order of a different schedule, so that the origin is found beyond it.
+			 * Arrivals which are also found from the later dispatch order, with that as the origin, are removed in MakeDepartureListScheduleMode. */
+			if (journey_ended || !this->PredictLaterDispatch(order, departure_tick)) {
+				discard_tentative();
+				return;
+			}
+			tentative_start = this->result.size();
 		}
 
 		while (type == D_DEPARTURE && this->calling_settings.IsDeparture(order, this->source)) {
@@ -1826,6 +2127,8 @@ void DepartureListScheduleModeSlotEvaluator::EvaluateSlotIndexForType(DepartureT
 		order = this->v->orders->GetNext(order);
 		require_travel_time = true;
 	}
+
+	discard_tentative();
 }
 
 void DepartureListScheduleModeSlotEvaluator::EvaluateSlots(DepartureTypes types)
@@ -2154,6 +2457,28 @@ static DepartureList MakeDepartureListScheduleMode(DepartureOrderDestinationDete
 			d->ShiftTimes(new_tick - d->scheduled_tick);
 			d->sequence_id = 0;
 		}
+	}
+
+	if (types.Test(D_ARRIVAL)) {
+		/* An arrival beyond an intermediate dispatch point can be found both from an earlier dispatch point (following the vehicle beyond the intermediate one)
+		 * and from the intermediate dispatch point itself. Keep only the one with the longest history, which has the actual origin. */
+		std::map<std::tuple<const Vehicle *, const Order *, StateTicks>, size_t> arrival_map;
+		bool erase = false;
+		for (size_t i = 0; i < result.size(); i++) {
+			const Departure *d = result[i].get();
+			if (d->type != D_ARRIVAL) continue;
+			auto [it, inserted] = arrival_map.try_emplace(std::make_tuple(d->vehicle, d->order, d->scheduled_tick), i);
+			if (inserted) continue;
+			std::unique_ptr<Departure> &existing = result[it->second];
+			if (d->calling_at.size() > existing->calling_at.size()) {
+				existing.reset();
+				it->second = i;
+			} else {
+				result[i].reset();
+			}
+			erase = true;
+		}
+		if (erase) result.erase(std::remove(result.begin(), result.end(), nullptr), result.end());
 	}
 
 	SortDepartures(result);
